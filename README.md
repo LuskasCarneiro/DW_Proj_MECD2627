@@ -25,7 +25,7 @@ This project designs, implements, and demonstrates a **Formula 1 Data Warehouse*
 Selecting the **2024, 2025, and 2026** full seasons provides a rich, modern, and historically compelling dataset:
 - **Cross-Regulation Comparison:** Captures the final two years of the ground-effect era (**2024–2025**) alongside the major **2026 regulation reset**, enabling direct analytical comparisons of lap pace, tire behavior, reliability, and team competitiveness across eras.
 - **Real-World Slowly Changing Dimensions (SCD Type 2):** Spans high-profile driver transfers and constructor rebrands/entries across the three seasons, allowing genuine historical tracking rather than static dimension tables.
-- **Complete FastF1 Coverage:** All three seasons have full high-resolution timing, sector, compound, track status, and weather feeds available through FastF1 and Jolpica-F1.
+- **Complete Open-Source API Coverage:** All three seasons have full high-resolution lap, sector, stint/compound, pit stop, track status, weather, and championship feeds available for free via OpenF1 and Jolpica-F1 (no paid subscription or API key required).
 
 The warehouse is modeled at the **atomic lap grain** across full race weekends (Practice, Qualifying, Sprint, and Race sessions), paired with a **periodic championship standings snapshot**, enabling broad analyses of race pace, tire degradation, weather impact, reliability, pit strategies, and championship progression.
 
@@ -47,26 +47,26 @@ The warehouse is modeled at the **atomic lap grain** across full race weekends (
 ## Dimensional Model Overview
 
 ### Fact Tables
-1. **`Fact_Lap`** *(Transaction Fact — Atomic Grain: 1 row per driver, per lap, per session)*
-   - **Additive measures:** `lap_time_sec`, `sector1_time_sec`, `sector2_time_sec`, `sector3_time_sec`, `pit_duration_sec`, `lap_count`
-   - **Non-additive / descriptive measures:** `speed_i1`, `speed_i2`, `speed_fl`, `speed_st`, `tyre_life`, `position`
-2. **`Fact_Championship_Snapshot`** *(Periodic Snapshot Fact — Grain: 1 row per driver, per race round)*
+1. **`fact_lap`** *(Transaction Fact — Atomic Grain: 1 row per driver, per lap, per session)*
+   - **Additive measures:** `lap_time_sec`, `sector1_time_sec`, `sector2_time_sec`, `sector3_time_sec`, `pit_duration_sec`, `lap_count`, `is_pit_lap`
+   - **Non-additive / contextual measures:** `tyre_life`, `is_fresh_tyre`, `is_accurate`, `speed_i1`, `speed_i2`, `speed_st`, `air_temp_c`, `track_temp_c`
+2. **`fact_championship_snapshot`** *(Periodic Snapshot Fact — Grain: 1 row per driver, per Grand Prix round)*
    - **Semi-additive measures:** `cumulative_points`, `cumulative_wins`, `points_gap_to_leader`
-   - **Additive measures:** `points_scored_in_round`
-   - **Non-additive measures:** `grid_position`, `championship_position`, `classified_position`
+   - **Additive measures:** `race_points`, `sprint_points`, `points_scored_in_round`, `races_started`
+   - **Non-additive measures:** `grid_position`, `finish_position`, `championship_position`, `positions_gained`
 
 ### Dimensions
-| Dimension | Description | Notes |
+| Dimension | Attributes | Notes |
 | :--- | :--- | :--- |
-| **`Dim_Date`** | Calendar date, season (year), month, day, day of week, round number | Temporal, Conformed |
-| **`Dim_Driver`** | Driver code, full name, nationality, DOB, permanent number, team affiliation | Conformed, **SCD Type 2** |
-| **`Dim_Team`** | Constructor name, nationality, team color | Conformed, **SCD Type 2** |
-| **`Dim_Circuit`** | Circuit name, Grand Prix event, location, country, track length | Conformed |
-| **`Dim_Session`** | Session type (FP1, FP2, FP3, Qualifying, Sprint Shootout, Sprint, Race) | Conformed |
-| **`Dim_Compound`** | Tire compound (Soft, Medium, Hard, Intermediate, Wet) & dry/wet category | Used by `Fact_Lap` |
-| **`Dim_Track_Status`** | Flag/track condition (Green, Yellow, Safety Car, VSC, Red Flag) | Used by `Fact_Lap` |
-| **`Dim_Weather`** | Bucketed weather state (dry/rain, track & air temperature bands, wind level) | Used by `Fact_Lap` |
-| **`Dim_Finish_Status`** | Race classification status (Finished, +1 Lap, Mechanical DNF, Crash DNF, DSQ) | Used by `Fact_Championship_Snapshot` |
+| **`dim_date`** | `date_key`, `full_date`, `year`, `quarter`, `month`, `month_name`, `day`, `day_of_week`, `day_name`, `is_weekend` | Temporal, Conformed |
+| **`dim_driver`** | `driver_id`, `abbreviation`, `driver_number`, `first_name`, `last_name`, `full_name`, `nationality`, `team_name`, `valid_from`, `valid_to`, `is_current` | Conformed, **SCD Type 2** |
+| **`dim_team`** | `team_id`, `team_name`, `team_color`, `valid_from`, `valid_to`, `is_current` | Conformed, **SCD Type 2** |
+| **`dim_circuit`** | `event_name`, `official_event_name`, `location`, `country`, `event_format` | Conformed |
+| **`dim_session`** | `session_code` (`FP1`, `FP2`, `FP3`, `Q`, `SQ`, `SS`, `S`, `R`), `session_name`, `session_category`, `awards_points` | Conformed |
+| **`dim_compound`** | `compound_code` (`SOFT`, `MEDIUM`, `HARD`, `INTERMEDIATE`, `WET`, `UNKNOWN`), `compound_category` | Used by `fact_lap` |
+| **`dim_track_status`** | `status_code`, `status_name` (Green, Yellow, Safety Car, VSC, Red Flag), `is_neutralized` | Used by `fact_lap` |
+| **`dim_weather`** | `is_raining`, `rain_label`, `track_temp_band`, `air_temp_band`, `wind_band` | Used by `fact_lap` |
+| **`dim_finish_status`** | `status_text`, `status_category` (Finished, Lapped, Accident/Collision, Mechanical, Disqualified/DNS, Other DNF), `is_finished` | Used by `fact_championship_snapshot` |
 
 ### Dimensional Bus Matrix
 
@@ -122,3 +122,11 @@ python3 -m venv .venv
 ```
 
 The warehouse is generated locally at `data/f1_dw.duckdb` (gitignored so every team member reproduces it cleanly from the ETL pipeline).
+
+### Querying the Warehouse
+
+Sample OLAP queries (`ROLLUP`, `CUBE`, SCD Type 2 history, semi-additive snapshots, drill-across, and reliability analysis) are provided in [`sql/sample_olap_queries.sql`](sql/sample_olap_queries.sql):
+
+```bash
+.venv/bin/python -c "import duckdb; con = duckdb.connect('data/f1_dw.duckdb', read_only=True); print(con.execute('SELECT COUNT(*) FROM fact_lap').fetchone())"
+```
