@@ -46,6 +46,8 @@ The warehouse is modeled at the **atomic lap grain** across full race weekends (
 
 ## Dimensional Model Overview
 
+![Formula 1 Data Warehouse Star / Constellation Schema](docs/star_schema.png)
+
 ### Fact Tables
 1. **`fact_lap`** *(Transaction Fact — Atomic Grain: 1 row per driver, per lap, per session)*
    - **Additive measures:** `lap_time_sec`, `sector1_time_sec`, `sector2_time_sec`, `sector3_time_sec`, `pit_duration_sec`, `lap_count`, `is_pit_lap`
@@ -88,6 +90,9 @@ The warehouse is modeled at the **atomic lap grain** across full race weekends (
 ## Project Structure
 
 ```text
+├── docs/
+│   ├── star_schema.png         # Dimensional Star / Constellation Schema diagram
+│   └── generate_schema_diagram.py
 ├── sql/
 │   ├── schema.sql              # DuckDB Star Schema DDL (9 Dimensions + 2 Fact Tables)
 │   └── sample_olap_queries.sql # Analytical OLAP queries (ROLLUP, CUBE, SCD2, snapshots)
