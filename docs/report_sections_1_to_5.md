@@ -278,8 +278,23 @@ Key data quality and integration challenges resolved during transformation inclu
 - **Idempotency:** Before inserting laps for a session or snapshots for a round, existing rows for that `(season, round_number[, session_key])` are deleted, allowing safe partial or incremental re-runs without duplicate facts.
 - **Bulk DuckDB Ingestion:** Prepared rows are staged as a Pandas DataFrame (`stage_df`) and bulk-inserted into DuckDB via `INSERT INTO ... SELECT nextval(...), ... FROM stage_df` for high throughput.
 
-### 4.6 Final Warehouse Load Summary *(Updated automatically once 2024–2026 ETL completes)*
-> *Pending completion of the active 2024–2026 ETL run — row counts for all 11 tables will be populated here automatically.*
+### 4.6 Final Warehouse Load Summary (2024–2026 Full Build)
+- **Database file:** `data/f1_dw.duckdb` (`24 MB`, cleanly checkpointed)
+- **Coverage:** 3 complete seasons (`2024`: 24 rounds / 120 sessions, `2025`: 24 rounds / 120 sessions, `2026`: 23 rounds / 115 sessions — **355 official sessions total**)
+
+| Table | Type | Row Count |
+| :--- | :--- | ---: |
+| `fact_lap` | Transaction Fact | **197,105** |
+| `fact_championship_snapshot` | Periodic Snapshot Fact | **1,464** |
+| `dim_date` | Dimension (Temporal, Conformed) | **213** |
+| `dim_driver` | Dimension (Conformed, SCD Type 2) | **91** |
+| `dim_team` | Dimension (Conformed, SCD Type 2) | **13** |
+| `dim_circuit` | Dimension (Conformed) | **29** |
+| `dim_session` | Dimension (Conformed, Static) | **8** |
+| `dim_compound` | Dimension (Static) | **6** |
+| `dim_track_status` | Dimension (Static) | **7** |
+| `dim_weather` | Dimension (Bucketed Mini-Dim) | **53** |
+| `dim_finish_status` | Dimension | **5** |
 
 ---
 
