@@ -1,5 +1,3 @@
-"""Configuration constants for the Formula 1 Data Warehouse ETL."""
-
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -16,8 +14,6 @@ OPENF1_BASE_URL = "https://api.openf1.org/v1"
 JOLPICA_BASE_URL = "https://api.jolpi.ca/ergast/f1"
 HTTP_USER_AGENT = "FEUP-MECD-F1-DataWarehouse/1.0"
 
-# Canonical team lineage mapping so constructor rebrands share the same natural team_id
-# and generate clean SCD Type 2 version history in dim_team.
 TEAM_LINEAGE_MAP = {
     "red bull racing": "red_bull",
     "red bull": "red_bull",
@@ -45,7 +41,6 @@ TEAM_LINEAGE_MAP = {
     "cadillac f1 team": "cadillac",
 }
 
-# Mapping from OpenF1 session_name values to standardized dim_session codes
 SESSION_NAME_TO_CODE = {
     "Practice 1": "FP1",
     "Practice 2": "FP2",

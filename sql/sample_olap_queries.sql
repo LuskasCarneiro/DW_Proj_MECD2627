@@ -1,9 +1,4 @@
--- =============================================================================
--- Sample OLAP Queries — Formula 1 Data Warehouse (DuckDB)
--- Demonstrates: ROLLUP, CUBE, SCD Type 2, Semi-Additive Snapshots, Drill-Across
--- =============================================================================
-
--- 1. Row counts across all tables
+-- 1. Row counts
 SELECT 'fact_lap' AS table_name, COUNT(*) AS row_count FROM fact_lap
 UNION ALL SELECT 'fact_championship_snapshot', COUNT(*) FROM fact_championship_snapshot
 UNION ALL SELECT 'dim_date', COUNT(*) FROM dim_date
@@ -16,7 +11,7 @@ UNION ALL SELECT 'dim_track_status', COUNT(*) FROM dim_track_status
 UNION ALL SELECT 'dim_weather', COUNT(*) FROM dim_weather
 UNION ALL SELECT 'dim_finish_status', COUNT(*) FROM dim_finish_status;
 
--- 2. OLAP ROLLUP: Total laps & average clean lap time by Season -> Session Category
+-- 2. ROLLUP: Season -> Session Category
 SELECT
     d.year AS season,
     s.session_category,
@@ -32,7 +27,7 @@ WHERE f.is_accurate = TRUE
 GROUP BY ROLLUP (d.year, s.session_category)
 ORDER BY d.year NULLS LAST, s.session_category NULLS LAST;
 
--- 3. OLAP CUBE: Tire Compound x Weather (Dry/Wet) Race Pace Analysis
+-- 3. CUBE: Compound x Weather
 SELECT
     c.compound_code,
     w.rain_label,
@@ -48,7 +43,7 @@ WHERE s.session_code = 'R'
 GROUP BY CUBE (c.compound_code, w.rain_label)
 ORDER BY c.compound_code NULLS LAST, w.rain_label NULLS LAST;
 
--- 4. SCD Type 2 Showcase: Drivers with Multiple Historical Versions (Team / Number Changes)
+-- 4. SCD Type 2: Drivers with multiple versions
 SELECT
     driver_id,
     full_name,
@@ -64,7 +59,7 @@ WHERE driver_id IN (
 )
 ORDER BY driver_id, valid_from;
 
--- 5. SCD Type 2 Showcase: Constructors that Rebranded Over Time
+-- 5. SCD Type 2: Constructors with rebrands
 SELECT
     team_id,
     team_name,
@@ -78,9 +73,7 @@ WHERE team_id IN (
 )
 ORDER BY team_id, valid_from;
 
--- 6. Semi-Additive Snapshot Query: Constructor Cumulative Points at Final Loaded Round per Season
---    Correctly sums semi-additive `cumulative_points` across drivers within a SINGLE round,
---    and NEVER sums across multiple rounds.
+-- 6. Semi-additive snapshot: Constructor standings at final round per season
 WITH latest_rounds AS (
     SELECT season, MAX(round_number) AS max_round
     FROM fact_championship_snapshot
@@ -99,8 +92,7 @@ JOIN dim_team t ON snap.team_key = t.team_key
 GROUP BY snap.season, snap.round_number, t.team_name
 ORDER BY snap.season, team_cumulative_points DESC;
 
--- 7. Drill-Across Query: Combining Fact_Lap (Race Pace) + Fact_Championship_Snapshot (Points)
---    via Conformed Dimensions (Dim_Date, Dim_Driver, Dim_Team)
+-- 7. Drill-across: Race pace + Championship points
 WITH race_pace AS (
     SELECT
         f.season,
@@ -144,7 +136,7 @@ LEFT JOIN race_pace rp
  AND sp.team_name = rp.team_name
 ORDER BY sp.season, sp.total_points DESC;
 
--- 8. Reliability Analysis: Finish Status Breakdown by Season & Constructor
+-- 8. Reliability breakdown by season and constructor
 SELECT
     snap.season,
     t.team_name,

@@ -1,5 +1,3 @@
-"""Data cleaning, normalization, and feature derivation helpers for OpenF1 & Jolpica."""
-
 import unicodedata
 from typing import Optional, Tuple
 import pandas as pd
@@ -8,7 +6,6 @@ from etl.config import TEAM_LINEAGE_MAP
 
 
 def normalize_driver_id(full_name: str) -> str:
-    """Create an ASCII, accent-free natural driver_id so OpenF1 & Jolpica match 100%."""
     if not full_name or pd.isna(full_name):
         return "unknown"
     nfkd = unicodedata.normalize("NFKD", str(full_name).strip())
@@ -17,7 +14,6 @@ def normalize_driver_id(full_name: str) -> str:
 
 
 def safe_int(val) -> Optional[int]:
-    """Convert value to int safely, returning None for NaN/null/non-numeric."""
     if pd.isna(val):
         return None
     try:
@@ -27,7 +23,6 @@ def safe_int(val) -> Optional[int]:
 
 
 def safe_float(val) -> Optional[float]:
-    """Convert value to float safely, returning None for NaN/null."""
     if pd.isna(val):
         return None
     try:
@@ -37,7 +32,6 @@ def safe_float(val) -> Optional[float]:
 
 
 def canonical_team_id(team_name: str) -> str:
-    """Map a constructor name to its canonical lineage team_id for SCD Type 2 tracking."""
     if not team_name or pd.isna(team_name):
         return "unknown"
     cleaned = str(team_name).strip().lower()
@@ -47,7 +41,6 @@ def canonical_team_id(team_name: str) -> str:
 
 
 def normalize_compound(compound_val) -> str:
-    """Normalize tire compound string to a valid dim_compound code."""
     valid = {"SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET"}
     if pd.isna(compound_val):
         return "UNKNOWN"
@@ -58,10 +51,6 @@ def normalize_compound(compound_val) -> str:
 def bucket_weather(
     rainfall, track_temp, air_temp, wind_speed
 ) -> Tuple[bool, str, str, str, str]:
-    """Bucket raw environmental measurements into dim_weather attributes.
-
-    Returns: (is_raining, rain_label, track_temp_band, air_temp_band, wind_band)
-    """
     is_raining = bool(rainfall) if pd.notna(rainfall) else False
     rain_label = "Wet" if is_raining else "Dry"
 
@@ -103,7 +92,6 @@ def bucket_weather(
 
 
 def categorize_finish_status(status_text: str) -> Tuple[str, bool]:
-    """Categorize a race finish status string into (status_category, is_finished)."""
     if not status_text or pd.isna(status_text):
         return "Other DNF", False
     s = str(status_text).strip()
@@ -147,16 +135,6 @@ def categorize_finish_status(status_text: str) -> Tuple[str, bool]:
 
 
 def _build_track_status_timeline(race_control_df: Optional[pd.DataFrame]) -> pd.DataFrame:
-    """Convert OpenF1 race_control messages into a timestamped track_status timeline.
-
-    Maps to standard FIA status codes in dim_track_status:
-      '1' = Green / All Clear
-      '2' = Yellow Flag
-      '4' = Safety Car
-      '5' = Red Flag
-      '6' = VSC Deployed
-      '7' = VSC Ending
-    """
     if race_control_df is None or race_control_df.empty or "date" not in race_control_df.columns:
         return pd.DataFrame(columns=["rc_dt", "track_status_code"])
 
@@ -200,7 +178,6 @@ def enrich_openf1_laps(
     weather_df: Optional[pd.DataFrame],
     race_control_df: Optional[pd.DataFrame],
 ) -> pd.DataFrame:
-    """Enrich OpenF1 laps with stint/compound/tyre_life, pit duration, weather, and track status."""
     if laps_df is None or laps_df.empty:
         return pd.DataFrame()
 
@@ -212,7 +189,6 @@ def enrich_openf1_laps(
     df["lap_number"] = df["lap_number"].astype(int)
     df["lap_dt"] = pd.to_datetime(df.get("date_start"), errors="coerce", utc=True)
 
-    # 1. Attach Stint info (compound, stint_number, tyre_life, is_fresh_tyre)
     stint_lookup = {}
     if stints_df is not None and not stints_df.empty:
         for s in stints_df.itertuples(index=False):
@@ -251,7 +227,6 @@ def enrich_openf1_laps(
     df["tyre_life"] = tyre_lives
     df["is_fresh_tyre"] = fresh_flags
 
-    # 2. Attach Pit Stop info (pit_duration_sec, is_pit_in)
     pit_lookup = {}
     if pit_df is not None and not pit_df.empty:
         for p in pit_df.itertuples(index=False):
@@ -281,7 +256,6 @@ def enrich_openf1_laps(
     df["pit_duration_sec"] = pit_durs
     df["is_pit_lap"] = pit_flags
 
-    # 3. Attach Weather via merge_asof on lap_dt <-> weather.date
     if weather_df is not None and not weather_df.empty and "date" in weather_df.columns:
         w = weather_df[["date", "air_temperature", "track_temperature", "rainfall", "wind_speed"]].copy()
         w["w_dt"] = pd.to_datetime(w["date"], errors="coerce", utc=True)
@@ -311,7 +285,6 @@ def enrich_openf1_laps(
         for col in ("air_temperature", "track_temperature", "rainfall", "wind_speed"):
             df[col] = None
 
-    # 4. Attach Track Status via merge_asof on lap_dt <-> race_control timeline
     rc_tl = _build_track_status_timeline(race_control_df)
     if not rc_tl.empty:
         valid_mask = df["lap_dt"].notna()

@@ -1,13 +1,3 @@
-"""Main CLI entrypoint for the Formula 1 Data Warehouse ETL pipeline (OpenF1 + Jolpica).
-
-Usage examples:
-    # Quick smoke test (Round 1 of 2024 & 2025, Qualifying + Race):
-    .venv/bin/python -m etl.run_etl --seasons 2024 2025 --rounds 1 --sessions Q R --reset
-
-    # Full 3-season build (2024, 2025, 2026 — all weekend sessions):
-    .venv/bin/python -m etl.run_etl --seasons 2024 2025 2026 --reset
-"""
-
 import argparse
 import logging
 from datetime import date
@@ -35,7 +25,6 @@ logger = logging.getLogger("etl")
 
 
 def _build_driver_meta_from_openf1(drivers_df: pd.DataFrame) -> Dict[int, dict]:
-    """Build driver_number -> metadata dict from OpenF1 /drivers response."""
     meta: Dict[int, dict] = {}
     if drivers_df is None or drivers_df.empty:
         return meta
@@ -50,10 +39,8 @@ def _build_driver_meta_from_openf1(drivers_df: pd.DataFrame) -> Dict[int, dict]:
         full_name = str(getattr(row, "full_name", "") or "").strip()
         if not full_name:
             full_name = " ".join(p for p in (first_name, last_name) if p) or abbr or str(drv_num)
-        # Normalize full_name to Title Case if ALL CAPS
         if full_name.isupper():
             full_name = full_name.title()
-        # Use stable ASCII natural key so OpenF1 and Jolpica align even with accents/number changes
         driver_id = normalize_driver_id(full_name)
         team_name = str(getattr(row, "team_name", "") or "").strip() or "Unknown"
         team_color = str(getattr(row, "team_colour", "") or "").strip() or None
@@ -83,7 +70,6 @@ def load_laps_for_session(
     session_date: date,
     circuit_key: int,
 ) -> int:
-    """Transform and bulk-load OpenF1 laps for one session into fact_lap."""
     laps_df = bundle.get("laps")
     if laps_df is None or laps_df.empty:
         return 0
@@ -102,7 +88,6 @@ def load_laps_for_session(
     date_key = dims.get_or_create_date(session_date)
     session_key = dims.get_session_key(session_code)
 
-    # Idempotency: delete previously loaded laps for this exact session
     con.execute(
         """
         DELETE FROM fact_lap
@@ -250,7 +235,6 @@ def load_championship_snapshot_for_round(
     season_cum_points: Dict[str, float],
     season_cum_wins: Dict[str, int],
 ) -> int:
-    """Fetch official Jolpica race & sprint results and load fact_championship_snapshot."""
     race_results = client.get_jolpica_race_results(season, round_number)
     if not race_results:
         return 0
@@ -287,7 +271,6 @@ def load_championship_snapshot_for_round(
         drv_num = str(res.get("number") or drv.get("permanentNumber") or "").strip() or None
         nationality = drv.get("nationality")
 
-        # Prefer OpenF1 team_name/team_color when available so SCD2 matches fact_lap seamlessly
         of1_info = openf1_driver_meta.get(safe_int(drv_num)) if drv_num else None
         team_name = (of1_info["team_name"] if of1_info else None) or cons.get("name") or "Unknown"
         team_color = of1_info["team_color"] if of1_info else None
@@ -392,7 +375,6 @@ def run_etl(
     sessions_filter: Optional[List[str]] = None,
     reset: bool = False,
 ) -> None:
-    """Execute the full OpenF1 + Jolpica ETL pipeline in strict chronological order."""
     client = CachedAPIClient()
     con = get_connection(reset=reset)
     init_schema(con)
@@ -411,7 +393,6 @@ def run_etl(
             logger.warning("No OpenF1 sessions found for season %d", season)
             continue
 
-        # Build meeting_key -> meeting metadata lookup
         meeting_meta: Dict[int, dict] = {}
         if not meetings_df.empty:
             for m in meetings_df.itertuples(index=False):
@@ -424,7 +405,6 @@ def run_etl(
                         "country_name": getattr(m, "country_name", None),
                     }
 
-        # Assign chronological round_number (1..N) per unique GP meeting_key
         gp_meetings = (
             sessions_df.groupby("meeting_key", as_index=False)["date_start_dt"]
             .min()

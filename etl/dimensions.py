@@ -1,5 +1,3 @@
-"""Dimension seeding, lookup, and SCD Type 2 upsert logic."""
-
 from datetime import date, timedelta
 from typing import Dict, Optional
 import duckdb
@@ -39,8 +37,6 @@ STATIC_TRACK_STATUSES = [
 
 
 class DimensionManager:
-    """Manages dimension lookups, caching, and SCD Type 2 updates in DuckDB."""
-
     def __init__(self, con: duckdb.DuckDBPyConnection):
         self.con = con
         self._session_cache: Dict[str, int] = {}
@@ -52,7 +48,6 @@ class DimensionManager:
         self._finish_status_cache: Dict[str, int] = {}
 
     def seed_static_dimensions(self) -> None:
-        """Seed static conformed and reference dimensions idempotently."""
         for code, name, category, awards_points in STATIC_SESSIONS:
             self.con.execute(
                 """
@@ -118,13 +113,12 @@ class DimensionManager:
         return self._track_status_cache.get(status_code, self._track_status_cache["UNKNOWN"])
 
     def get_or_create_date(self, dt: date) -> int:
-        """Insert date into dim_date if missing and return date_key (YYYYMMDD)."""
         date_key = int(dt.strftime("%Y%m%d"))
         if date_key in self._date_cache:
             return date_key
 
         quarter = (dt.month - 1) // 3 + 1
-        dow = dt.isoweekday()  # 1=Mon..7=Sun
+        dow = dt.isoweekday()
         self.con.execute(
             """
             INSERT INTO dim_date (
@@ -158,7 +152,6 @@ class DimensionManager:
         country: str,
         event_format: Optional[str],
     ) -> int:
-        """Insert circuit/event into dim_circuit if missing and return circuit_key."""
         nat_key = f"{location.strip().lower()}|{country.strip().lower()}"
         if nat_key in self._circuit_cache:
             return self._circuit_cache[nat_key]
@@ -193,7 +186,6 @@ class DimensionManager:
         air_temp_band: str,
         wind_band: str,
     ) -> int:
-        """Insert bucketed weather combination if missing and return weather_key."""
         nat_key = f"{rain_label}|{track_temp_band}|{air_temp_band}|{wind_band}"
         if nat_key in self._weather_cache:
             return self._weather_cache[nat_key]
@@ -221,7 +213,6 @@ class DimensionManager:
         return key
 
     def get_or_create_finish_status(self, status_text: str) -> int:
-        """Insert finish status into dim_finish_status if missing and return finish_status_key."""
         cleaned = str(status_text).strip() if status_text else "Unknown"
         if cleaned in self._finish_status_cache:
             return self._finish_status_cache[cleaned]
@@ -254,7 +245,6 @@ class DimensionManager:
         team_color: Optional[str],
         effective_date: date,
     ) -> int:
-        """SCD Type 2 upsert for dim_team. Tracks constructor rebrands by canonical team_id."""
         cleaned_name = str(team_name).strip() if team_name else "Unknown"
         team_id = canonical_team_id(cleaned_name)
         cleaned_color = str(team_color).strip() if team_color else None
@@ -284,7 +274,6 @@ class DimensionManager:
 
         curr_key, curr_name, curr_color, curr_valid_from = current
         if curr_name.strip().lower() == cleaned_name.lower():
-            # Fill missing color without creating a new SCD2 version
             if not curr_color and cleaned_color:
                 self.con.execute(
                     "UPDATE dim_team SET team_color = ? WHERE team_key = ?",
@@ -292,7 +281,6 @@ class DimensionManager:
                 )
             return curr_key
 
-        # Tracked attribute (team_name) changed -> expire old version and insert new version
         close_date = max(curr_valid_from, effective_date - timedelta(days=1))
         self.con.execute(
             """
@@ -327,7 +315,6 @@ class DimensionManager:
         team_name: str,
         effective_date: date,
     ) -> int:
-        """SCD Type 2 upsert for dim_driver. Tracks team switches and racing number changes."""
         cleaned_id = str(driver_id).strip().lower()
         cleaned_abbr = str(abbreviation).strip().upper() if abbreviation else None
         cleaned_num = str(driver_number).strip() if driver_number else None
@@ -376,7 +363,6 @@ class DimensionManager:
         if not team_changed and not num_changed:
             return curr_key
 
-        # Tracked attribute changed -> expire old version and insert new version
         close_date = max(curr_valid_from, effective_date - timedelta(days=1))
         self.con.execute(
             """

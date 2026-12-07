@@ -19,5 +19,6 @@ Thumbs.db
 .idea/
 
 # Local planning notes & misc
+LOCAL_NOTES.md
 plano.txt
 .Rhistory
