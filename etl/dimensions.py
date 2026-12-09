@@ -46,6 +46,8 @@ class DimensionManager:
         self._circuit_cache: Dict[str, int] = {}
         self._weather_cache: Dict[str, int] = {}
         self._finish_status_cache: Dict[str, int] = {}
+        # dim_team rows whose name came from Jolpica (provisional): the first OpenF1 name for that team overwrites it instead of opening a version.
+        self._provisional_team_keys: set = set()
 
     def seed_static_dimensions(self) -> None:
         for code, name, category, awards_points in STATIC_SESSIONS:
@@ -239,12 +241,28 @@ class DimensionManager:
         self._finish_status_cache[cleaned] = key
         return key
 
+    def get_current_team_key(self, team_id: str) -> Optional[int]:
+        row = self.con.execute(
+            "SELECT team_key FROM dim_team WHERE team_id = ? AND is_current = TRUE",
+            [team_id],
+        ).fetchone()
+        return row[0] if row else None
+
     def upsert_team_scd2(
         self,
         team_name: str,
         team_color: Optional[str],
         effective_date: date,
+        team_id: Optional[str] = None,
+        authoritative: bool = True,
     ) -> int:
+        """SCD2 on dim_team. A new version is opened only when the *name* changes
+        within the same canonical team_id (a rebrand such as Kick Sauber -> Audi).
+
+        authoritative=False is used for names that come from Jolpica (e.g. 'Red Bull'
+        instead of OpenF1's 'Red Bull Racing'): such names never open a new version,
+        they only create the team if it does not exist yet.
+        """
         cleaned_name = str(team_name).strip() if team_name else "Unknown"
         team_id = canonical_team_id(cleaned_name)
         cleaned_color = str(team_color).strip() if team_color else None
@@ -270,10 +288,19 @@ class DimensionManager:
                 """,
                 [new_key, team_id, cleaned_name, cleaned_color, effective_date],
             )
+            if not authoritative:
+                self._provisional_team_keys.add(new_key)
             return new_key
 
         curr_key, curr_name, curr_color, curr_valid_from = current
-        if curr_name.strip().lower() == cleaned_name.lower():
+        if authoritative and curr_key in self._provisional_team_keys:
+            self.con.execute(
+                "UPDATE dim_team SET team_color = ? WHERE team_key = ?",
+                [cleaned_color, curr_key],
+            )
+            self._provisional_team_keys.discard(curr_key)
+            return curr_key
+        if not authoritative or curr_name.strip().lower() == cleaned_name.lower():
             if not curr_color and cleaned_color:
                 self.con.execute(
                     "UPDATE dim_team SET team_color = ? WHERE team_key = ?",
@@ -312,6 +339,7 @@ class DimensionManager:
         last_name: Optional[str],
         full_name: str,
         nationality: Optional[str],
+        team_id: str,
         team_name: str,
         effective_date: date,
     ) -> int:
@@ -319,27 +347,28 @@ class DimensionManager:
         cleaned_abbr = str(abbreviation).strip().upper() if abbreviation else None
         cleaned_num = str(driver_number).strip() if driver_number else None
         cleaned_team = str(team_name).strip() if team_name else "Unknown"
+        cleaned_team_id = str(team_id).strip().lower() if team_id else canonical_team_id(cleaned_team)
         cleaned_full = str(full_name).strip() if full_name else (cleaned_abbr or cleaned_id)
 
         current = self.con.execute(
             """
-            SELECT driver_key, team_name, driver_number, valid_from
+            SELECT driver_key, team_id, driver_number, valid_from
             FROM dim_driver
             WHERE driver_id = ? AND is_current = TRUE
             """,
             [cleaned_id],
         ).fetchone()
 
-        if current is None:
+        def _insert() -> int:
             new_key = self.con.execute("SELECT nextval('seq_driver_key')").fetchone()[0]
             self.con.execute(
                 """
                 INSERT INTO dim_driver (
                     driver_key, driver_id, abbreviation, driver_number,
-                    first_name, last_name, full_name, nationality, team_name,
+                    first_name, last_name, full_name, nationality, team_id, team_name,
                     valid_from, valid_to, is_current
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE '9999-12-31', TRUE)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE '9999-12-31', TRUE)
                 """,
                 [
                     new_key,
@@ -350,19 +379,34 @@ class DimensionManager:
                     last_name,
                     cleaned_full,
                     nationality,
+                    cleaned_team_id,
                     cleaned_team,
                     effective_date,
                 ],
             )
             return new_key
 
-        curr_key, curr_team, curr_num, curr_valid_from = current
-        team_changed = curr_team.strip().lower() != cleaned_team.lower()
+        if current is None:
+            return _insert()
+
+        curr_key, curr_team_id, curr_num, curr_valid_from = current
+        team_changed = (
+            cleaned_team_id != "unknown"
+            and curr_team_id != "unknown"
+            and curr_team_id != cleaned_team_id
+        )
         num_changed = (cleaned_num is not None) and (curr_num is not None) and (curr_num != cleaned_num)
+
+        if curr_team_id == "unknown" and cleaned_team_id != "unknown":
+            # Fill in a team that was unknown when the version was opened (no new version).
+            self.con.execute(
+                "UPDATE dim_driver SET team_id = ?, team_name = ? WHERE driver_key = ?",
+                [cleaned_team_id, cleaned_team, curr_key],
+            )
 
         if not team_changed and not num_changed:
             return curr_key
-
+        
         close_date = max(curr_valid_from, effective_date - timedelta(days=1))
         self.con.execute(
             """
@@ -372,27 +416,4 @@ class DimensionManager:
             """,
             [close_date, curr_key],
         )
-        new_key = self.con.execute("SELECT nextval('seq_driver_key')").fetchone()[0]
-        self.con.execute(
-            """
-            INSERT INTO dim_driver (
-                driver_key, driver_id, abbreviation, driver_number,
-                first_name, last_name, full_name, nationality, team_name,
-                valid_from, valid_to, is_current
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE '9999-12-31', TRUE)
-            """,
-            [
-                new_key,
-                cleaned_id,
-                cleaned_abbr,
-                cleaned_num,
-                first_name,
-                last_name,
-                cleaned_full,
-                nationality,
-                cleaned_team,
-                effective_date,
-            ],
-        )
-        return new_key
+        return _insert()

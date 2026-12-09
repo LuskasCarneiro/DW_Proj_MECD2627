@@ -9,9 +9,11 @@ from etl.db import get_connection, init_schema
 from etl.dimensions import DimensionManager
 from etl.extract import CachedAPIClient
 from etl.transform import (
+    DriverResolver,
     bucket_weather,
     enrich_openf1_laps,
     normalize_driver_id,
+    canonical_team_id,
     safe_float,
     safe_int,
 )
@@ -23,6 +25,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger("etl")
 
+def _clean_str(val) -> Optional[str]:
+    """Strip a value to a string, treating None/NaN/'' as missing (pandas turns null into NaN)."""
+    if val is None or (not isinstance(val, str) and pd.isna(val)):
+        return None
+    out = str(val).strip()
+    return out or None
+
 
 def _build_driver_meta_from_openf1(drivers_df: pd.DataFrame) -> Dict[int, dict]:
     meta: Dict[int, dict] = {}
@@ -33,25 +42,22 @@ def _build_driver_meta_from_openf1(drivers_df: pd.DataFrame) -> Dict[int, dict]:
         drv_num = safe_int(getattr(row, "driver_number", None))
         if drv_num is None:
             continue
-        abbr = str(getattr(row, "name_acronym", "") or "").strip().upper() or None
-        first_name = str(getattr(row, "first_name", "") or "").strip() or None
-        last_name = str(getattr(row, "last_name", "") or "").strip() or None
-        full_name = str(getattr(row, "full_name", "") or "").strip()
+        abbr = _clean_str(getattr(row, "name_acronym", None))
+        abbr = abbr.upper() if abbr else None
+        first_name = _clean_str(getattr(row, "first_name", None))
+        last_name = _clean_str(getattr(row, "last_name", None))
+        full_name = _clean_str(getattr(row, "full_name", None))
         if not full_name:
             full_name = " ".join(p for p in (first_name, last_name) if p) or abbr or str(drv_num)
-        if full_name.isupper():
-            full_name = full_name.title()
-        driver_id = normalize_driver_id(full_name)
-        team_name = str(getattr(row, "team_name", "") or "").strip() or "Unknown"
-        team_color = str(getattr(row, "team_colour", "") or "").strip() or None
-        country = str(getattr(row, "country_code", "") or "").strip() or None
+        team_name = _clean_str(getattr(row, "team_name", None))
+        team_color = _clean_str(getattr(row, "team_colour", None))
+        country = _clean_str(getattr(row, "country_code", None))
 
         meta[drv_num] = {
-            "driver_id": driver_id,
             "abbreviation": abbr,
             "driver_number": str(drv_num),
-            "first_name": first_name.title() if first_name and first_name.isupper() else first_name,
-            "last_name": last_name.title() if last_name and last_name.isupper() else last_name,
+            "first_name": first_name,
+            "last_name": last_name,
             "full_name": full_name,
             "nationality": country,
             "team_name": team_name,
@@ -63,6 +69,7 @@ def _build_driver_meta_from_openf1(drivers_df: pd.DataFrame) -> Dict[int, dict]:
 def load_laps_for_session(
     con,
     dims: DimensionManager,
+    resolver: DriverResolver,
     bundle: Dict[str, pd.DataFrame],
     season: int,
     round_number: int,
@@ -101,35 +108,38 @@ def load_laps_for_session(
 
     for drv_num in enriched["driver_number"].dropna().unique():
         drv_num_int = int(drv_num)
-        info = driver_meta.get(drv_num_int)
-        if info:
-            team_key_map[drv_num_int] = dims.upsert_team_scd2(
-                info["team_name"], info["team_color"], session_date
+        of1 = driver_meta.get(drv_num_int) or {"driver_number": str(drv_num_int)}
+        info, team_hint = resolver.resolve_openf1(season, round_number, of1)
+        of1_team_name = of1.get("team_name")
+        team_id = canonical_team_id(of1_team_name)
+        if team_id != "unknown":
+            team_key = dims.upsert_team_scd2(
+                of1_team_name, of1.get("team_color"), session_date, team_id=team_id
             )
-            driver_key_map[drv_num_int] = dims.upsert_driver_scd2(
-                driver_id=info["driver_id"],
-                abbreviation=info["abbreviation"],
-                driver_number=info["driver_number"],
-                first_name=info["first_name"],
-                last_name=info["last_name"],
-                full_name=info["full_name"],
-                nationality=info["nationality"],
-                team_name=info["team_name"],
-                effective_date=session_date,
+            team_name = of1_team_name
+        elif team_hint != "unknown":
+            team_id = team_hint
+            team_key = dims.get_current_team_key(team_id) or dims.upsert_team_scd2(
+                resolver.jolpica_team_name(team_id), None, session_date, team_id=team_id, authoritative=False
             )
+            team_name = con.execute("SELECT team_name FROM dim_team WHERE team_key = ?", [team_key]).fetchone()[0]
         else:
-            team_key_map[drv_num_int] = dims.upsert_team_scd2("Unknown", None, session_date)
-            driver_key_map[drv_num_int] = dims.upsert_driver_scd2(
-                driver_id=f"driver_{drv_num_int}",
-                abbreviation=None,
-                driver_number=str(drv_num_int),
-                first_name=None,
-                last_name=None,
-                full_name=f"Driver #{drv_num_int}",
-                nationality=None,
-                team_name="Unknown",
-                effective_date=session_date,
-            )
+            team_key = dims.upsert_team_scd2("Unknown", None, session_date, team_id="unknown")
+            team_name = "Unknown"
+
+        team_key_map[drv_num_int] = team_key
+        driver_key_map[drv_num_int] = dims.upsert_driver_scd2(
+            driver_id=info["driver_id"],
+            abbreviation=info["abbreviation"],
+            driver_number=info["driver_number"],
+            first_name=info["first_name"],
+            last_name=info["last_name"],
+            full_name=info["full_name"],
+            nationality=info["nationality"],
+            team_id=team_id,
+            team_name=team_name,
+            effective_date=session_date,
+        )
 
     rows = []
     for row in enriched.itertuples(index=False):
@@ -223,10 +233,33 @@ def load_laps_for_session(
     return len(rows)
 
 
+def _resolve_snapshot_team(
+    con,
+    dims: DimensionManager,
+    team_id: str,
+    jolpica_name: Optional[str],
+    of1_info: Optional[dict],
+    race_date: date,
+) -> Tuple[int, str]:
+    if of1_info and canonical_team_id(of1_info.get("team_name")) == team_id:
+        key = dims.upsert_team_scd2(
+            of1_info["team_name"], of1_info.get("team_color"), race_date, team_id=team_id
+        )
+        return key, of1_info["team_name"]
+    key = dims.get_current_team_key(team_id)
+    if key is None:
+        key = dims.upsert_team_scd2(
+            jolpica_name or team_id, None, race_date, team_id=team_id, authoritative=False
+        )
+    name = con.execute("SELECT team_name FROM dim_team WHERE team_key = ?", [key]).fetchone()[0]
+    return key, name
+
+
 def load_championship_snapshot_for_round(
     con,
     dims: DimensionManager,
     client: CachedAPIClient,
+    resolver: DriverResolver,
     season: int,
     round_number: int,
     race_date: date,
@@ -240,12 +273,12 @@ def load_championship_snapshot_for_round(
         return 0
 
     sprint_results = client.get_jolpica_sprint_results(season, round_number)
+    resolver.load_round(season, round_number, race_results, sprint_results)
+
     sprint_pts_by_driver: Dict[str, float] = {}
     for sr in sprint_results:
-        drv = sr.get("Driver", {})
-        full = f"{drv.get('givenName', '')} {drv.get('familyName', '')}".strip()
-        d_id = normalize_driver_id(full) if full else normalize_driver_id(str(drv.get("driverId", "")))
-        sprint_pts_by_driver[d_id] = safe_float(sr.get("points", 0.0)) or 0.0
+        info, _ = resolver.resolve_jolpica_result(sr)
+        sprint_pts_by_driver[info["driver_id"]] = safe_float(sr.get("points", 0.0)) or 0.0
 
     date_key = dims.get_or_create_date(race_date)
     session_key = dims.get_session_key("R")
@@ -260,20 +293,13 @@ def load_championship_snapshot_for_round(
 
     round_entries = []
     for res in race_results:
-        drv = res.get("Driver", {})
-        cons = res.get("Constructor", {})
-
-        first_name = drv.get("givenName")
-        last_name = drv.get("familyName")
-        full_name = f"{first_name or ''} {last_name or ''}".strip() or drv.get("code") or "Unknown"
-        driver_id = normalize_driver_id(full_name)
-        abbr = drv.get("code")
-        drv_num = str(res.get("number") or drv.get("permanentNumber") or "").strip() or None
-        nationality = drv.get("nationality")
-
-        of1_info = openf1_driver_meta.get(safe_int(drv_num)) if drv_num else None
-        team_name = (of1_info["team_name"] if of1_info else None) or cons.get("name") or "Unknown"
-        team_color = of1_info["team_color"] if of1_info else None
+        info, team_id = resolver.resolve_jolpica_result(res)
+        driver_id = info["driver_id"]
+        num = safe_int(info.get("driver_number"))
+        of1_info = openf1_driver_meta.get(num) if num is not None else None
+        team_key, team_name = _resolve_snapshot_team(
+            con, dims, team_id, res.get("Constructor", {}).get("name"), of1_info, race_date
+        )
 
         race_pts = safe_float(res.get("points", 0.0)) or 0.0
         sprint_pts = sprint_pts_by_driver.get(driver_id, 0.0)
@@ -286,15 +312,15 @@ def load_championship_snapshot_for_round(
         season_cum_points[driver_id] = season_cum_points.get(driver_id, 0.0) + round_pts
         season_cum_wins[driver_id] = season_cum_wins.get(driver_id, 0) + is_win
 
-        team_key = dims.upsert_team_scd2(team_name, team_color, race_date)
         driver_key = dims.upsert_driver_scd2(
             driver_id=driver_id,
-            abbreviation=abbr,
-            driver_number=drv_num,
-            first_name=first_name,
-            last_name=last_name,
-            full_name=full_name,
-            nationality=nationality,
+            abbreviation=info["abbreviation"],
+            driver_number=info["driver_number"],
+            first_name=info["first_name"],
+            last_name=info["last_name"],
+            full_name=info["full_name"],
+            nationality=info["nationality"],
+            team_id=team_id,
             team_name=team_name,
             effective_date=race_date,
         )
@@ -382,6 +408,10 @@ def run_etl(
     dims = DimensionManager(con)
     dims.seed_static_dimensions()
 
+    resolver = DriverResolver(client)
+    for season in seasons:
+        resolver.load_season(season)
+
     total_laps = 0
     total_snapshots = 0
 
@@ -441,6 +471,13 @@ def run_etl(
                 event_format=event_format,
             )
 
+            resolver.load_round(
+                season,
+                round_num,
+                client.get_jolpica_race_results(season, round_num),
+                client.get_jolpica_sprint_results(season, round_num),
+            )
+
             for sess in m_sessions.itertuples(index=False):
                 session_code = sess.session_code
                 if sessions_filter and session_code not in sessions_filter:
@@ -477,6 +514,7 @@ def run_etl(
                 loaded_laps = load_laps_for_session(
                     con=con,
                     dims=dims,
+                    resolver=resolver,
                     bundle=bundle,
                     season=season,
                     round_number=round_num,
@@ -493,6 +531,7 @@ def run_etl(
                         con=con,
                         dims=dims,
                         client=client,
+                        resolver=resolver,
                         season=season,
                         round_number=round_num,
                         race_date=session_date,

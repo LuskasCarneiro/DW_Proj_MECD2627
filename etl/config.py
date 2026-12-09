@@ -32,14 +32,54 @@ TEAM_LINEAGE_MAP = {
     "rb f1 team": "racing_bulls",
     "visa cash app rb": "racing_bulls",
     "racing bulls": "racing_bulls",
+    "racing bulls f1 team": "racing_bulls",
     "alfa romeo": "sauber_audi",
     "kick sauber": "sauber_audi",
     "sauber": "sauber_audi",
     "stake f1 team kick sauber": "sauber_audi",
     "audi": "sauber_audi",
+    "audi f1 team": "sauber_audi",
     "cadillac": "cadillac",
     "cadillac f1 team": "cadillac",
+    "cadillac formula 1 team": "cadillac",
 }
+
+# Jolpica constructorId -> canonical team_id (Jolpica names such as "Red Bull"
+# differ from OpenF1 names such as "Red Bull Racing", so the stable id is used).
+JOLPICA_CONSTRUCTOR_MAP = {
+    "red_bull": "red_bull",
+    "ferrari": "ferrari",
+    "mercedes": "mercedes",
+    "mclaren": "mclaren",
+    "aston_martin": "aston_martin",
+    "alpine": "alpine",
+    "williams": "williams",
+    "haas": "haas",
+    "rb": "racing_bulls",
+    "alphatauri": "racing_bulls",
+    "racing_bulls": "racing_bulls",
+    "sauber": "sauber_audi",
+    "kick_sauber": "sauber_audi",
+    "alfa": "sauber_audi",
+    "audi": "sauber_audi",
+    "cadillac": "cadillac",
+}
+
+# Keyword fallback for team names that are not in TEAM_LINEAGE_MAP.
+# Order matters: "racing bulls" must be tested before "red bull".
+TEAM_KEYWORD_RULES = [
+    (("racing bull", "visa cash app", "alphatauri", "rb f1"), "racing_bulls"),
+    (("red bull",), "red_bull"),
+    (("sauber", "audi", "alfa romeo"), "sauber_audi"),
+    (("ferrari",), "ferrari"),
+    (("mercedes",), "mercedes"),
+    (("mclaren",), "mclaren"),
+    (("aston martin",), "aston_martin"),
+    (("alpine",), "alpine"),
+    (("williams",), "williams"),
+    (("haas",), "haas"),
+    (("cadillac",), "cadillac"),
+]
 
 SESSION_NAME_TO_CODE = {
     "Practice 1": "FP1",

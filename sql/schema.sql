@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS dim_driver (
     last_name     VARCHAR,
     full_name     VARCHAR NOT NULL,
     nationality   VARCHAR,
+    team_id       VARCHAR NOT NULL,
     team_name     VARCHAR NOT NULL,
     valid_from    DATE NOT NULL,
     valid_to      DATE NOT NULL DEFAULT DATE '9999-12-31',

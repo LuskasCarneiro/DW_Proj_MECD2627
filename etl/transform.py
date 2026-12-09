@@ -1,8 +1,9 @@
+import re
 import unicodedata
-from typing import Optional, Tuple
+from typing import Dict, FrozenSet, List, Set, Optional, Tuple
 import pandas as pd
 
-from etl.config import TEAM_LINEAGE_MAP
+from etl.config import TEAM_LINEAGE_MAP, JOLPICA_CONSTRUCTOR_MAP, TEAM_KEYWORD_RULES
 
 
 def normalize_driver_id(full_name: str) -> str:
@@ -32,11 +33,14 @@ def safe_float(val) -> Optional[float]:
 
 
 def canonical_team_id(team_name: str) -> str:
-    if not team_name or pd.isna(team_name):
+    if not team_name is None or (not isinstance(team_name, str) and pd.isna(team_name)):
         return "unknown"
-    cleaned = str(team_name).strip().lower()
+    cleaned = " ".join(str(team_name).strip().lower().split())
     if cleaned in TEAM_LINEAGE_MAP:
         return TEAM_LINEAGE_MAP[cleaned]
+    for keywords, team_id in TEAM_KEYWORD_RULES:
+        if any(k in cleaned for k in keywords):
+            return team_id
     return cleaned.replace(" ", "_")
 
 
@@ -46,6 +50,37 @@ def normalize_compound(compound_val) -> str:
         return "UNKNOWN"
     code = str(compound_val).strip().upper()
     return code if code in valid else "UNKNOWN"
+
+def canonical_team_id_from_jolpica(constructor: dict) -> str:
+    """Canonical team_id from a Jolpica Constructor object (constructorId first, then name)."""
+    if not constructor:
+        return "unknown"
+    cid = str(constructor.get("constructorId") or "").strip().lower()
+    if cid in JOLPICA_CONSTRUCTOR_MAP:
+        return JOLPICA_CONSTRUCTOR_MAP[cid]
+    return canonical_team_id(constructor.get("name"))
+
+
+def _ascii_lower(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", str(text).strip())
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
+
+def name_tokens(full_name) -> Set[str]:
+    """Set of lower-case ASCII name tokens, independent of name order.
+
+    'ZHOU Guanyu' (OpenF1) and 'Guanyu Zhou' (Jolpica) both give {'guanyu', 'zhou'}.
+    """
+    if full_name is None or (not isinstance(full_name, str) and pd.isna(full_name)):
+        return set()
+    cleaned = re.sub(r"[^a-z0-9 ]", " ", _ascii_lower(full_name).replace("-", " "))
+    return {tok for tok in cleaned.split() if tok}
+
+
+def name_token_key(full_name) -> str:
+    """Order-independent fallback driver id (sorted name tokens)."""
+    toks = name_tokens(full_name)
+    return "_".join(sorted(toks)) if toks else "unknown"
 
 
 def bucket_weather(
@@ -309,3 +344,152 @@ def enrich_openf1_laps(
         df["track_status_code"] = "1"
 
     return df
+
+# Cross-API driver identity (OpenF1 <-> Jolpica-F1)
+
+def _title_if_upper(val: Optional[str]) -> Optional[str]:
+    if val and val.isupper():
+        return val.title()
+    return val
+
+
+def _jolpica_full_name(drv: dict) -> str:
+    return f"{drv.get('givenName', '') or ''} {drv.get('familyName', '') or ''}".strip()
+
+
+def driver_info_from_jolpica(drv: dict, number: Optional[str] = None) -> dict:
+    full_name = _jolpica_full_name(drv) or drv.get("code") or drv.get("driverId") or "Unknown"
+    return {
+        "driver_id": str(drv.get("driverId") or name_token_key(full_name)).strip().lower(),
+        "abbreviation": (drv.get("code") or None),
+        "driver_number": number or (str(drv.get("permanentNumber")) if drv.get("permanentNumber") else None),
+        "first_name": drv.get("givenName"),
+        "last_name": drv.get("familyName"),
+        "full_name": full_name,
+        "nationality": drv.get("nationality"),
+    }
+
+
+class DriverResolver:
+    def __init__(self, client):
+        self.client = client
+        self._loaded_seasons: set = set()
+        self._season_by_tokens: Dict[int, Dict[FrozenSet[str], dict]] = {}
+        self._season_by_code: Dict[int, Dict[str, List[dict]]] = {}
+        self._all_by_tokens: Dict[FrozenSet[str], dict] = {}
+        self._round_numbers: Dict[Tuple[int, int], Dict[int, Tuple[dict, str]]] = {}
+        self._jolpica_team_names: Dict[str, str] = {}
+        self._season_numbers: Dict[int, Dict[int, dict]] = {}
+
+    # ------------------------------------------------------------------ loading
+    def load_season(self, season: int) -> None:
+        if season in self._loaded_seasons:
+            return
+        self._loaded_seasons.add(season)
+        by_tokens: Dict[FrozenSet[str], dict] = {}
+        by_code: Dict[str, List[dict]] = {}
+        for drv in self.client.get_jolpica_season_drivers(season):
+            toks = frozenset(name_tokens(_jolpica_full_name(drv)))
+            if toks:
+                by_tokens[toks] = drv
+                self._all_by_tokens.setdefault(toks, drv)
+            code = str(drv.get("code") or "").strip().upper()
+            if code:
+                by_code.setdefault(code, []).append(drv)
+        self._season_by_tokens[season] = by_tokens
+        self._season_by_code[season] = by_code
+
+    def load_round(self, season: int, round_number: int, *result_lists: List[dict]) -> None:
+        """Index car numbers from Jolpica race/sprint results of one round."""
+        self.load_season(season)
+        mapping = self._round_numbers.setdefault((season, round_number), {})
+        season_map = self._season_numbers.setdefault(season, {})
+        for results in result_lists:
+            for res in results or []:
+                drv = res.get("Driver", {})
+                num = safe_int(res.get("number") or drv.get("permanentNumber"))
+                if num is None or not drv.get("driverId"):
+                    continue
+                team_id = canonical_team_id_from_jolpica(res.get("Constructor", {}))
+                if res.get("Constructor", {}).get("name"):
+                    self._jolpica_team_names[team_id] = res["Constructor"]["name"]
+                mapping[num] = (drv, team_id)
+                season_map[num] = drv
+                toks = frozenset(name_tokens(_jolpica_full_name(drv)))
+                if toks:
+                    self._season_by_tokens.setdefault(season, {})[toks] = drv
+                    self._all_by_tokens.setdefault(toks, drv)
+
+    def jolpica_team_name(self, team_id: str) -> str:
+        return self._jolpica_team_names.get(team_id) or team_id.replace("_", " ").title()
+
+    # ---------------------------------------------------------------- resolving
+    def _match_by_name(self, season: int, full_name: str, last_name: Optional[str], code: Optional[str]) -> Optional[dict]:
+        toks = frozenset(name_tokens(full_name))
+        if not toks:
+            return None
+        season_tokens = self._season_by_tokens.get(season, {})
+        if toks in season_tokens:
+            return season_tokens[toks]
+        if toks in self._all_by_tokens:
+            return self._all_by_tokens[toks]
+
+        last_toks = name_tokens(last_name) if last_name else set()
+        for pool in (season_tokens, self._all_by_tokens):
+            cands = [
+                drv
+                for cand_toks, drv in pool.items()
+                if (toks <= cand_toks or cand_toks <= toks)
+                and (not last_toks or last_toks <= cand_toks)
+                and len(toks & cand_toks) >= 2
+            ]
+            ids = {c.get("driverId") for c in cands}
+            if len(ids) == 1:
+                return cands[0]
+
+        if code and last_toks:
+            for drv in self._season_by_code.get(season, {}).get(code.upper(), []):
+                if last_toks <= name_tokens(drv.get("familyName")):
+                    return drv
+        return None
+
+    def resolve_openf1(self, season: int, round_number: int, of1: dict) -> Tuple[dict, str]:
+        """Return (canonical driver info, team_id hint from Jolpica or 'unknown')."""
+        self.load_season(season)
+        num = safe_int(of1.get("driver_number"))
+        team_hint = "unknown"
+
+        jdrv = None
+        hit = self._round_numbers.get((season, round_number), {}).get(num) if num is not None else None
+        if hit:
+            jdrv, team_hint = hit
+        if jdrv is None and num is not None:
+            jdrv = self._season_numbers.get(season, {}).get(num)
+        if jdrv is None:
+            jdrv = self._match_by_name(season, of1.get("full_name"), of1.get("last_name"), of1.get("abbreviation"))
+
+        if jdrv is not None:
+            info = driver_info_from_jolpica(jdrv, number=str(num) if num is not None else None)
+            # Keep OpenF1's acronym when Jolpica has no code.
+            info["abbreviation"] = info["abbreviation"] or of1.get("abbreviation")
+            return info, team_hint
+
+        full_name = of1.get("full_name") or of1.get("abbreviation") or f"Driver #{num}"
+        return (
+            {
+                "driver_id": name_token_key(full_name) if name_tokens(full_name) else f"driver_{num}",
+                "abbreviation": of1.get("abbreviation"),
+                "driver_number": str(num) if num is not None else None,
+                "first_name": _title_if_upper(of1.get("first_name")),
+                "last_name": _title_if_upper(of1.get("last_name")),
+                "full_name": full_name,
+                "nationality": of1.get("nationality"),
+            },
+            team_hint,
+        )
+
+    def resolve_jolpica_result(self, res: dict) -> Tuple[dict, str]:
+        drv = res.get("Driver", {})
+        num = res.get("number") or drv.get("permanentNumber")
+        info = driver_info_from_jolpica(drv, number=str(num).strip() if num else None)
+        return info, canonical_team_id_from_jolpica(res.get("Constructor", {}))

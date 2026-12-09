@@ -115,6 +115,10 @@ class CachedAPIClient:
         data = self.get_json(f"{JOLPICA_BASE_URL}/{season}/races.json", {"limit": 100})
         return data.get("MRData", {}).get("RaceTable", {}).get("Races", []) if isinstance(data, dict) else []
 
+    def get_jolpica_season_drivers(self, season: int) -> List[dict]:
+        data = self.get_json(f"{JOLPICA_BASE_URL}/{season}/drivers.json", {"limit": 100})
+        return data.get("MRData", {}).get("DriverTable", {}).get("Drivers", []) if isinstance(data, dict) else []
+
     def get_jolpica_race_results(self, season: int, round_number: int) -> List[dict]:
         data = self.get_json(f"{JOLPICA_BASE_URL}/{season}/{round_number}/results.json", {"limit": 100})
         races = data.get("MRData", {}).get("RaceTable", {}).get("Races", []) if isinstance(data, dict) else []
