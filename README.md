@@ -170,6 +170,6 @@ See [`docs/report_sections_1_to_5.md`](docs/report_sections_1_to_5.md) for the f
 - [x] **2. Planning: dimensional bus matrix, dimensions and facts dictionary**
 - [x] **3. Dimensional data model (explained)**
 - [x] **4. Data sources selection, extraction, transformation and loading**
-- [~] **5. Querying and data analysis** *(starter OLAP queries in `sql/sample_olap_queries.sql`; additional analysis can be added)*
+- [x] **5. Querying and data analysis** *(starter OLAP queries in `sql/sample_olap_queries.sql`; additional analysis can be added)*
 - [ ] **6. Visualization**
 - [ ] **7. Conclusion & critical reflection (DW vs. operational databases)**
