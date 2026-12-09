@@ -34,7 +34,7 @@ def safe_float(val) -> Optional[float]:
 
 
 def canonical_team_id(team_name: str) -> str:
-    if not team_name is None or (not isinstance(team_name, str) and pd.isna(team_name)):
+    if team_name is None or (not isinstance(team_name, str) and pd.isna(team_name)):
         return "unknown"
     cleaned = " ".join(str(team_name).strip().lower().split())
     if cleaned in TEAM_LINEAGE_MAP:
@@ -132,7 +132,7 @@ def categorize_finish_status(status_text: str) -> Tuple[str, bool]:
         return "Other DNF", False
     s = str(status_text).strip()
     sl = s.lower()
-    
+
     if sl == DID_NOT_PARTICIPATE.lower():
         return "Did Not Participate", False
     if sl == "finished":

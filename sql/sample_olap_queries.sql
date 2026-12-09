@@ -49,6 +49,7 @@ SELECT
     full_name,
     abbreviation,
     driver_number,
+    team_id,
     team_name,
     valid_from,
     valid_to,
@@ -73,7 +74,10 @@ WHERE team_id IN (
 )
 ORDER BY team_id, valid_from;
 
--- 6. Semi-additive snapshot: Constructor standings at final round per season
+-- 6a. Semi-additive snapshot: Drivers' standings at the final round of each season.
+-- The snapshot carries every driver seen in the season forward, so the final round
+-- holds the complete standings (including drivers who left mid-season).
+-- cumulative_points may be summed across drivers WITHIN one round, never across rounds.
 WITH latest_rounds AS (
     SELECT season, MAX(round_number) AS max_round
     FROM fact_championship_snapshot
@@ -81,50 +85,66 @@ WITH latest_rounds AS (
 )
 SELECT
     snap.season,
-    snap.round_number,
-    t.team_name,
-    SUM(snap.cumulative_points) AS team_cumulative_points,
-    SUM(snap.cumulative_wins) AS team_cumulative_wins
+    snap.championship_position,
+    dr.full_name,
+    snap.cumulative_points,
+    snap.cumulative_wins,
+    snap.points_gap_to_leader,
+    SUM(snap.cumulative_points) OVER (PARTITION BY snap.season) AS total_points_awarded
 FROM fact_championship_snapshot snap
 JOIN latest_rounds lr
   ON snap.season = lr.season AND snap.round_number = lr.max_round
-JOIN dim_team t ON snap.team_key = t.team_key
-GROUP BY snap.season, snap.round_number, t.team_name
-ORDER BY snap.season, team_cumulative_points DESC;
+JOIN dim_driver dr ON snap.driver_key = dr.driver_key
+ORDER BY snap.season, snap.championship_position;
 
--- 7. Drill-across: Race pace + Championship points
+-- 6b. Constructor standings per season.
+-- Uses the additive points_scored_in_round, grouped by the team the points were
+-- scored for (team_key of each round), so drivers who switched teams mid-season
+-- are split correctly. Grouped by team_id so a rebrand is not split in two.
+SELECT
+    snap.season,
+    t.team_id,
+    ARG_MAX(t.team_name, snap.round_number) AS team_name,
+    SUM(snap.points_scored_in_round) AS team_points,
+    SUM(CASE WHEN snap.finish_position = 1 THEN 1 ELSE 0 END) AS team_wins
+FROM fact_championship_snapshot snap
+JOIN dim_team t ON snap.team_key = t.team_key
+GROUP BY snap.season, t.team_id
+ORDER BY snap.season, team_points DESC;
+
+-- 7. Drill-across: Race pace + Championship points (per driver and season).
+-- Joined on season + driver_id (not team_name), so drivers who switched teams
+-- mid-season are not split across rows. Their teams are listed instead.
 WITH race_pace AS (
     SELECT
         f.season,
         dr.driver_id,
-        dr.full_name,
-        t.team_name,
         SUM(f.lap_count) AS race_laps_completed,
         ROUND(AVG(CASE WHEN f.is_accurate AND NOT ts.is_neutralized THEN f.lap_time_sec END), 3) AS avg_clean_race_lap_sec
     FROM fact_lap f
     JOIN dim_driver dr ON f.driver_key = dr.driver_key
-    JOIN dim_team t ON f.team_key = t.team_key
     JOIN dim_session s ON f.session_key = s.session_key
     JOIN dim_track_status ts ON f.track_status_key = ts.track_status_key
     WHERE s.session_code = 'R'
-    GROUP BY f.season, dr.driver_id, dr.full_name, t.team_name
+    GROUP BY f.season, dr.driver_id
 ),
 season_points AS (
     SELECT
         snap.season,
         dr.driver_id,
-        t.team_name,
+        ARG_MAX(dr.full_name, snap.round_number) AS full_name,
+        STRING_AGG(DISTINCT t.team_name, ' / ') AS teams,
         SUM(snap.points_scored_in_round) AS total_points,
         SUM(snap.races_started) AS races_started
     FROM fact_championship_snapshot snap
     JOIN dim_driver dr ON snap.driver_key = dr.driver_key
     JOIN dim_team t ON snap.team_key = t.team_key
-    GROUP BY snap.season, dr.driver_id, t.team_name
+    GROUP BY snap.season, dr.driver_id
 )
 SELECT
     sp.season,
-    rp.full_name,
-    sp.team_name,
+    sp.full_name,
+    sp.teams,
     sp.races_started,
     sp.total_points,
     rp.race_laps_completed,
@@ -133,17 +153,20 @@ FROM season_points sp
 LEFT JOIN race_pace rp
   ON sp.season = rp.season
  AND sp.driver_id = rp.driver_id
- AND sp.team_name = rp.team_name
 ORDER BY sp.season, sp.total_points DESC;
 
--- 8. Reliability breakdown by season and constructor
+-- 8. Reliability breakdown by season and constructor.
+-- Carried-forward rows ('Did Not Participate') are excluded: they are not race entries.
+-- Note: from 2025 Jolpica reports every retirement as just 'Retired', so for 2025+
+-- the Mechanical vs Accident/Collision split is not available.
 SELECT
     snap.season,
-    t.team_name,
+    t.team_id,
     fs.status_category,
     COUNT(*) AS race_entries
 FROM fact_championship_snapshot snap
 JOIN dim_team t ON snap.team_key = t.team_key
 JOIN dim_finish_status fs ON snap.finish_status_key = fs.finish_status_key
-GROUP BY snap.season, t.team_name, fs.status_category
-ORDER BY snap.season, t.team_name, race_entries DESC;
+WHERE fs.status_category <> 'Did Not Participate'
+GROUP BY snap.season, t.team_id, fs.status_category
+ORDER BY snap.season, t.team_id, race_entries DESC;

@@ -264,7 +264,7 @@ class DimensionManager:
         they only create the team if it does not exist yet.
         """
         cleaned_name = str(team_name).strip() if team_name else "Unknown"
-        team_id = canonical_team_id(cleaned_name)
+        team_id = team_id or canonical_team_id(cleaned_name)
         cleaned_color = str(team_color).strip() if team_color else None
 
         current = self.con.execute(
