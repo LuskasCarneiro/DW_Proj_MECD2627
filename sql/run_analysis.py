@@ -32,7 +32,8 @@ def split_queries(sql_text):
 def main():
     if not DB_PATH.exists():
         sys.exit(f"Database not found: {DB_PATH}. Run the ETL first.")
-    con = duckdb.connect(str(DB_PATH), read_only=True)
+    # not read-only: the file creates a few helper views (CREATE VIEW)
+    con = duckdb.connect(str(DB_PATH))
     OUT_PATH.parent.mkdir(exist_ok=True)
 
     lines = []
@@ -41,9 +42,13 @@ def main():
         lines.append(title)
         lines.append("=" * 100)
         try:
-            df = con.execute(sql).df()
-            lines.append(df.to_string(index=False) if len(df) else "(no rows)")
-            lines.append(f"[{len(df)} rows]")
+            if sql.lstrip().upper().startswith("CREATE"):
+                con.execute(sql)
+                lines.append("(view created)")
+            else:
+                df = con.execute(sql).df()
+                lines.append(df.to_string(index=False) if len(df) else "(no rows)")
+                lines.append(f"[{len(df)} rows]")
         except Exception as exc:  # keep going so one error does not hide the other results
             lines.append(f"ERROR: {exc}")
         lines.append("")
