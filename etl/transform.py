@@ -5,6 +5,7 @@ import pandas as pd
 
 from etl.config import TEAM_LINEAGE_MAP, JOLPICA_CONSTRUCTOR_MAP, TEAM_KEYWORD_RULES
 
+DID_NOT_PARTICIPATE = "Did not participate"
 
 def normalize_driver_id(full_name: str) -> str:
     if not full_name or pd.isna(full_name):
@@ -131,7 +132,9 @@ def categorize_finish_status(status_text: str) -> Tuple[str, bool]:
         return "Other DNF", False
     s = str(status_text).strip()
     sl = s.lower()
-
+    
+    if sl == DID_NOT_PARTICIPATE.lower():
+        return "Did Not Participate", False
     if sl == "finished":
         return "Finished", True
     if sl.startswith("+") or "lap" in sl or sl == "lapped":

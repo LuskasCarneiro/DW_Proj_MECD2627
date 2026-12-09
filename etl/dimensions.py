@@ -329,7 +329,14 @@ class DimensionManager:
             [new_key, team_id, cleaned_name, cleaned_color, effective_date],
         )
         return new_key
-
+    
+    def get_current_driver_key(self, driver_id: str) -> Optional[int]:
+        row = self.con.execute(
+            "SELECT driver_key FROM dim_driver WHERE driver_id = ? AND is_current = TRUE",
+            [str(driver_id).strip().lower()],
+        ).fetchone()
+        return row[0] if row else None
+    
     def upsert_driver_scd2(
         self,
         driver_id: str,

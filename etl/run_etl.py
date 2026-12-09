@@ -9,6 +9,7 @@ from etl.db import get_connection, init_schema
 from etl.dimensions import DimensionManager
 from etl.extract import CachedAPIClient
 from etl.transform import (
+    DID_NOT_PARTICIPATE,
     DriverResolver,
     bucket_weather,
     enrich_openf1_laps,
@@ -232,6 +233,8 @@ def load_laps_for_session(
     ).fetchall()
     return len(rows)
 
+_NOT_STARTED_STATUSES = {"did not start", "withdrew", "did not qualify", "did not prequalify"}
+
 
 def _resolve_snapshot_team(
     con,
@@ -265,20 +268,23 @@ def load_championship_snapshot_for_round(
     race_date: date,
     circuit_key: int,
     openf1_driver_meta: Dict[int, dict],
-    season_cum_points: Dict[str, float],
-    season_cum_wins: Dict[str, int],
+    season_state: Dict[str, dict],
 ) -> int:
+    """Periodic snapshot after the race of `round_number`.
+
+    One row for every driver who has taken part in a race or sprint so far this
+    season. Drivers absent from this round are carried forward with 0 points,
+    races_started = 0, NULL grid/finish, status 'Did not participate' and the
+    last team they drove for, so semi-additive totals stay complete.
+
+    `season_state` (driver_id -> cumulative points/wins and last team) is updated
+    in place and must be shared across the rounds of one season, in order.
+    """
     race_results = client.get_jolpica_race_results(season, round_number)
     if not race_results:
         return 0
-
     sprint_results = client.get_jolpica_sprint_results(season, round_number)
     resolver.load_round(season, round_number, race_results, sprint_results)
-
-    sprint_pts_by_driver: Dict[str, float] = {}
-    for sr in sprint_results:
-        info, _ = resolver.resolve_jolpica_result(sr)
-        sprint_pts_by_driver[info["driver_id"]] = safe_float(sr.get("points", 0.0)) or 0.0
 
     date_key = dims.get_or_create_date(race_date)
     session_key = dims.get_session_key("R")
@@ -291,27 +297,26 @@ def load_championship_snapshot_for_round(
         [season, round_number],
     )
 
-    round_entries = []
+    participants: Dict[str, dict] = {}
+    for sr in sprint_results:
+        info, team_id = resolver.resolve_jolpica_result(sr)
+        entry = participants.setdefault(
+            info["driver_id"], {"info": info, "team_id": team_id, "constructor": sr.get("Constructor", {}), "race": None}
+        )
+        entry["sprint_pts"] = safe_float(sr.get("points", 0.0)) or 0.0
     for res in race_results:
         info, team_id = resolver.resolve_jolpica_result(res)
-        driver_id = info["driver_id"]
+        entry = participants.setdefault(info["driver_id"], {"sprint_pts": 0.0})
+        entry.update({"info": info, "team_id": team_id, "constructor": res.get("Constructor", {}), "race": res})
+
+    round_entries = []
+    for driver_id, entry in participants.items():
+        info, team_id, res = entry["info"], entry["team_id"], entry["race"]
         num = safe_int(info.get("driver_number"))
         of1_info = openf1_driver_meta.get(num) if num is not None else None
         team_key, team_name = _resolve_snapshot_team(
-            con, dims, team_id, res.get("Constructor", {}).get("name"), of1_info, race_date
+            con, dims, team_id, entry["constructor"].get("name"), of1_info, race_date
         )
-
-        race_pts = safe_float(res.get("points", 0.0)) or 0.0
-        sprint_pts = sprint_pts_by_driver.get(driver_id, 0.0)
-        round_pts = race_pts + sprint_pts
-
-        finish_pos = safe_int(res.get("position"))
-        grid_pos = safe_int(res.get("grid"))
-        is_win = 1 if finish_pos == 1 else 0
-
-        season_cum_points[driver_id] = season_cum_points.get(driver_id, 0.0) + round_pts
-        season_cum_wins[driver_id] = season_cum_wins.get(driver_id, 0) + is_win
-
         driver_key = dims.upsert_driver_scd2(
             driver_id=driver_id,
             abbreviation=info["abbreviation"],
@@ -325,35 +330,66 @@ def load_championship_snapshot_for_round(
             effective_date=race_date,
         )
 
-        status_text = str(res.get("status") or "Unknown").strip()
-        finish_status_key = dims.get_or_create_finish_status(status_text)
+        sprint_pts = entry.get("sprint_pts", 0.0) or 0.0
+        if res is not None:
+            race_pts = safe_float(res.get("points", 0.0)) or 0.0
+            finish_pos = safe_int(res.get("position"))
+            grid_pos = safe_int(res.get("grid"))
+            status_text = str(res.get("status") or "Unknown").strip()
+            races_started = 0 if status_text.lower() in _NOT_STARTED_STATUSES else 1
+        else:  # took part in the sprint only
+            race_pts, finish_pos, grid_pos = 0.0, None, None
+            status_text, races_started = DID_NOT_PARTICIPATE, 0
+
+        round_pts = race_pts + sprint_pts
+        is_win = 1 if (res is not None and finish_pos == 1) else 0
+
+        state = season_state.setdefault(driver_id, {"cum_points": 0.0, "cum_wins": 0})
+        state["cum_points"] += round_pts
+        state["cum_wins"] += is_win
+        state["team_key"] = team_key
 
         pos_gained = (
             (grid_pos - finish_pos)
             if (grid_pos is not None and grid_pos > 0 and finish_pos is not None)
             else None
         )
-
         round_entries.append(
             {
                 "driver_id": driver_id,
-                "date_key": date_key,
                 "driver_key": driver_key,
                 "team_key": team_key,
-                "circuit_key": circuit_key,
-                "session_key": session_key,
-                "finish_status_key": finish_status_key,
-                "season": season,
-                "round_number": round_number,
-                "cumulative_points": season_cum_points[driver_id],
-                "cumulative_wins": season_cum_wins[driver_id],
+                "finish_status_key": dims.get_or_create_finish_status(status_text),
                 "race_points": race_pts,
                 "sprint_points": sprint_pts,
                 "points_scored_in_round": round_pts,
-                "races_started": 1,
+                "races_started": races_started,
                 "grid_position": grid_pos,
                 "finish_position": finish_pos,
                 "positions_gained": pos_gained,
+            }
+        )
+
+    dnp_status_key = dims.get_or_create_finish_status(DID_NOT_PARTICIPATE)
+    for driver_id, state in season_state.items():
+        if driver_id in participants:
+            continue
+        driver_key = dims.get_current_driver_key(driver_id)
+        if driver_key is None:
+            continue
+        round_entries.append(
+            {
+                "driver_id": driver_id,
+                "driver_key": driver_key,
+                "team_key": state["team_key"],
+                "finish_status_key": dnp_status_key,
+                "race_points": 0.0,
+                "sprint_points": 0.0,
+                "points_scored_in_round": 0.0,
+                "races_started": 0,
+                "grid_position": None,
+                "finish_position": None,
+                "positions_gained": None,
             }
         )
 
@@ -361,7 +397,7 @@ def load_championship_snapshot_for_round(
         return 0
 
     ranking: List[Tuple[str, float, int]] = sorted(
-        [(d, season_cum_points[d], season_cum_wins.get(d, 0)) for d in season_cum_points],
+        [(d, st["cum_points"], st["cum_wins"]) for d, st in season_state.items()],
         key=lambda x: (-x[1], -x[2], x[0]),
     )
     leader_points = ranking[0][1] if ranking else 0.0
@@ -369,8 +405,20 @@ def load_championship_snapshot_for_round(
 
     for entry in round_entries:
         d_id = entry.pop("driver_id")
-        entry["championship_position"] = rank_map[d_id]
-        entry["points_gap_to_leader"] = round(leader_points - entry["cumulative_points"], 2)
+        st = season_state[d_id]
+        entry.update(
+            {
+                "date_key": date_key,
+                "circuit_key": circuit_key,
+                "session_key": session_key,
+                "season": season,
+                "round_number": round_number,
+                "cumulative_points": st["cum_points"],
+                "cumulative_wins": st["cum_wins"],
+                "championship_position": rank_map[d_id],
+                "points_gap_to_leader": round(leader_points - st["cum_points"], 2),
+            }
+        )
 
     stage_df = pd.DataFrame(round_entries)
     con.execute(
@@ -442,9 +490,7 @@ def run_etl(
             .reset_index(drop=True)
         )
         meeting_to_round = {int(row.meeting_key): idx + 1 for idx, row in enumerate(gp_meetings.itertuples(index=False))}
-
-        season_cum_points: Dict[str, float] = {}
-        season_cum_wins: Dict[str, int] = {}
+        season_state: Dict[str, dict] = {}
 
         for meeting_key, round_num in meeting_to_round.items():
             if rounds_filter and round_num not in rounds_filter:
@@ -537,8 +583,7 @@ def run_etl(
                         race_date=session_date,
                         circuit_key=circuit_key,
                         openf1_driver_meta=openf1_driver_meta,
-                        season_cum_points=season_cum_points,
-                        season_cum_wins=season_cum_wins,
+                        season_state=season_state,
                     )
                     total_snapshots += loaded_snaps
                     logger.info(
